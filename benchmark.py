@@ -48,6 +48,8 @@ def main():
     ap.add_argument("--window", type=int, default=124)
     ap.add_argument("--ppl-tokens", type=int, default=1024)
     ap.add_argument("--budgets", default="32,64,128,256,512")
+    ap.add_argument("--repeats", type=int, default=5,
+                    help="runs per mode; the median run (by tok/s) is reported")
     ap.add_argument("--out", default="results")
     args = ap.parse_args()
 
@@ -74,23 +76,29 @@ def main():
 
     runs = {}
     for mode in MODES:
-        toks, st = generate(model, prompt, args.new_tokens, mode,
-                            args.sinks, args.window)
-        steps = st["step_s"]
-        last = steps[-64:]
-        runs[mode] = {
-            "tokens": toks,
-            "ttft_ms": st["ttft_s"] * 1e3,
-            "tok_s": len(steps) / sum(steps),
-            "last64_ms": sum(last) / len(last) * 1e3,
-            "cache_mib": st["cache_mib"][-1],
-            "step_ms": [s * 1e3 for s in steps],
-            "cache_curve": st["cache_mib"],
-        }
+        trials = []
+        for _ in range(args.repeats):
+            toks, st = generate(model, prompt, args.new_tokens, mode,
+                                args.sinks, args.window)
+            steps = st["step_s"]
+            last = steps[-64:]
+            trials.append({
+                "tokens": toks,
+                "ttft_ms": st["ttft_s"] * 1e3,
+                "tok_s": len(steps) / sum(steps),
+                "last64_ms": sum(last) / len(last) * 1e3,
+                "cache_mib": st["cache_mib"][-1],
+                "step_ms": [s * 1e3 for s in steps],
+                "cache_curve": st["cache_mib"],
+            })
+        trials.sort(key=lambda r: r["tok_s"])
+        runs[mode] = trials[len(trials) // 2]
+        runs[mode]["tok_s_range"] = (trials[0]["tok_s"], trials[-1]["tok_s"])
         r = runs[mode]
         print(f"{mode:>8}: TTFT {r['ttft_ms']:8.1f} ms | decode "
               f"{r['tok_s']:8.1f} tok/s | last-64 step {r['last64_ms']:6.2f} ms"
-              f" | final cache {r['cache_mib']:6.1f} MiB")
+              f" | final cache {r['cache_mib']:6.1f} MiB"
+              f" | tok/s range {r['tok_s_range'][0]:.1f}-{r['tok_s_range'][1]:.1f}")
 
     identical = torch.equal(runs["full"]["tokens"], runs["none"]["tokens"])
     print("Full-cache output identical to no-cache output:", identical)
@@ -160,15 +168,18 @@ def main():
         f"Environment: {env}", "",
         f"Model: `{args.model}` (float32), prompt {args.prompt_len} tokens, "
         f"{args.new_tokens} generated tokens, sliding cache = {args.sinks} "
-        f"sinks + {args.window} window.", "",
+        f"sinks + {args.window} window. Each mode was run {args.repeats} "
+        f"times; the median run (by decode tok/s) is shown.", "",
         "## Decode speed and memory", "",
-        "| Mode | Time to first token (ms) | Decode tok/s | Step latency, "
-        "last 64 tokens (ms) | Final KV cache (MiB) |",
+        "| Mode | Time to first token (ms) | Decode tok/s (min-max) | Step "
+        "latency, last 64 tokens (ms) | Final KV cache (MiB) |",
         "|---|---|---|---|---|",
     ]
     for mode in MODES:
         r = runs[mode]
-        lines.append(f"| {mode} | {r['ttft_ms']:.1f} | {r['tok_s']:.1f} | "
+        lo, hi = r["tok_s_range"]
+        lines.append(f"| {mode} | {r['ttft_ms']:.1f} | {r['tok_s']:.1f} "
+                     f"({lo:.0f}-{hi:.0f}) | "
                      f"{r['last64_ms']:.2f} | {r['cache_mib']:.1f} |")
     lines += [
         "",
