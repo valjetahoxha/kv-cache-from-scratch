@@ -12,25 +12,27 @@ Tesla T4, PyTorch 2.14, `gpt2` (float32), 32-token prompt, 512 generated tokens.
 
 | Mode | Time to first token (ms) | Decode tok/s | Step latency, last 64 tokens (ms) | Final KV cache (MiB) |
 |---|---|---|---|---|
-| No cache | 6.6 | 41.4 | 40.24 | 0.0 |
-| Full KV cache | 5.5 | 202.0 | 5.09 | 38.2 |
-| Sliding window + sinks | 5.6 | 198.3 | 4.93 | 9.0 |
+| No cache | 7.9 | 46.3 | 35.99 | 0.0 |
+| Full KV cache | 9.2 | 115.9 | 9.73 | 38.2 |
+| Sliding window + sinks | 14.7 | 145.3 | 6.88 | 9.0 |
 
-- The full KV cache decodes **4.9× faster** than no cache, and its greedy output is **token-for-token identical**.
-- The sliding cache uses **4.2× less KV memory** than the full cache, at almost the same speed.
-
-### Per-token latency
-Without a cache, each step costs more as the sequence grows. With a cache, the cost per step stays flat.
-
-![Per-token latency](results/latency_per_token.png)
-
-### KV cache memory
-
-![KV cache memory](results/cache_memory.png)
+- With the full KV cache, decoding is **2.5× faster** than with no cache, and the greedy output is **token-for-token identical**.
+- The sliding cache decodes **3.1× faster** than no cache and uses **4.2× less KV memory** than the full cache. Its memory stays flat however long generation runs.
+- Decode throughput on a shared Colab T4 varies by about 20% between runs. `benchmark.py` runs each mode 5 times and reports the median.
 
 ### Quality vs. cache budget
-A sliding window without sink tokens makes perplexity blow up at small budgets. Keeping 4 sink tokens keeps it close to full attention, which matches the attention-sink finding from StreamingLLM.
 
+Perplexity on 1024 tokens of the WikiText-2 test set. With full attention it is **15.93**.
+
+| KV cache budget (tokens) | 32 | 64 | 128 | 256 | 512 |
+|---|---|---|---|---|---|
+| Sliding window, 0 sinks | 22437.0 | 8940.5 | 4066.3 | 1233.8 | 59.7 |
+| Sliding window, 4 sinks | 127.7 | 76.5 | 55.5 | 41.0 | 21.1 |
+
+Without sink tokens, evicting the first tokens makes perplexity blow up, by over 1000× at small budgets. Keeping just 4 sinks keeps it within a few times of full attention. This reproduces the attention-sink effect described in StreamingLLM (Xiao et al., 2023).
+
+![Per-token latency](results/latency_per_token.png)
+![KV cache memory](results/cache_memory.png)
 ![Perplexity vs. cache budget](results/ppl_vs_budget.png)
 
 ## Correctness tests
@@ -40,6 +42,8 @@ Speed numbers only mean something if the cached model computes the same thing as
 - the full cache matches no-cache attention
 - the sliding cache matches equivalently masked attention, with and without sinks
 - generation produces the same tokens with and without the cache
+
+The cache-equivalence tests run in float64 so they catch real bugs exactly. In float32, the cached and uncached paths differ by about 1e-4 in logits that are in the hundreds, from kernel rounding alone. The generation test runs in float32.
 
 ## Code
 
@@ -55,8 +59,6 @@ Only the weights come from Hugging Face. The forward pass matches Hugging Face's
 How the caches work:
 - **Full cache:** a preallocated buffer per layer that doubles when it fills, so a decode step writes one slot instead of re-concatenating the whole cache.
 - **Sliding cache:** a fixed-size ring buffer of `n_sink + window` slots. Once it's full, each new token overwrites the oldest recent token. There's no copying and no attention mask, because every stored key is one the new query is allowed to see. Slot order doesn't matter: attention is a weighted sum over a set, and GPT-2's learned absolute positions are already added to the embeddings. For the same reason, tokens keep their original positions and runs are limited to GPT-2's 1024-token context.
-
-The cache-equivalence tests run in float64 so they catch real bugs exactly. In float32, the cached and uncached paths differ by about 1e-4 in logits that are in the hundreds, from kernel rounding alone. The generation test runs in float32.
 
 ## Run it
 
