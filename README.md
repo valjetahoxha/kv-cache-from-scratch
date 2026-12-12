@@ -41,6 +41,29 @@ Speed numbers only mean something if the cached model computes the same thing as
 - the sliding cache matches equivalently masked attention, with and without sinks
 - generation produces the same tokens with and without the cache
 
+## Code
+
+| File | What it does |
+|---|---|
+| `kv_cache.py` | GPT-2 forward pass written by hand (attention, masking, decoding loop), `FullKVCache`, `SlidingKVCache`, greedy `generate` with per-token timing, `perplexity` |
+| `test_kv_cache.py` | The 4 correctness tests above |
+| `benchmark.py` | Speed, memory and perplexity study; writes `results/RESULTS.md` and the charts |
+| `kv_cache_colab.ipynb` | Runs everything on a free Colab GPU |
+
+Only the weights come from Hugging Face. The forward pass matches Hugging Face's GPT-2 logits to within about 1e-6.
+
+How the sliding cache works: each layer stores the first `n_sink` tokens plus the most recent `window` tokens and evicts the rest by slicing, so no GPU sync is needed. GPT-2 uses learned absolute position embeddings, so tokens keep their original positions and runs are limited to its 1024-token context.
+
 ## Run it
 
-Open `kv_cache_colab.ipynb` in Google Colab, choose a **T4 GPU** runtime and run the cells in order.
+[![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/valjetahoxha/kv-cache-from-scratch/blob/main/kv_cache_colab.ipynb)
+
+Choose a **T4 GPU** runtime and run the cells in order. Locally:
+
+```bash
+pip install -r requirements.txt
+python test_kv_cache.py
+python benchmark.py --text-file your_text.txt
+```
+
+`python test_kv_cache.py --tiny` runs the tests on a small random GPT-2 with no download.

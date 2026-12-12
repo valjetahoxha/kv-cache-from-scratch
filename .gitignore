@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+wikitext2_test.txt
+results.zip
