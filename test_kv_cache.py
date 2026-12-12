@@ -1,5 +1,11 @@
 """Correctness tests: the caches must compute exactly what attention computes.
 
+The equivalence tests run in float64, so any real bug shows up while
+float32 rounding differences between attention kernels do not. GPT-2's
+logits are in the hundreds, and in float32 the cached and uncached paths
+differ by about 1e-4 from rounding alone. The generation test runs in
+float32, the precision the benchmark uses.
+
 Run:  python test_kv_cache.py          (real GPT-2 weights)
       python test_kv_cache.py --tiny   (small random GPT-2, no download)
 """
@@ -9,7 +15,7 @@ import torch
 
 from kv_cache import FullKVCache, SlidingKVCache, generate, load_gpt2
 
-ATOL = 1e-4
+ATOL = 1e-6  # float64
 
 
 def decode_one_by_one(model, ids, cache):
@@ -60,6 +66,7 @@ def test_generate_same_tokens_with_and_without_cache(model, ids):
 def main():
     torch.manual_seed(0)
     model = load_gpt2("tiny" if "--tiny" in sys.argv else "gpt2")
+    model64 = model.to_double()
     ids = torch.randint(0, 50257, (1, 96), device=model.device)
     tests = [test_full_cache_matches_no_cache,
              test_sliding_cache_matches_masked_attention,
@@ -67,8 +74,9 @@ def main():
              test_generate_same_tokens_with_and_without_cache]
     failed = 0
     for t in tests:
+        m = model if t is test_generate_same_tokens_with_and_without_cache else model64
         try:
-            t(model, ids)
+            t(m, ids)
             print(f"PASS  {t.__name__}")
         except AssertionError as e:
             failed += 1

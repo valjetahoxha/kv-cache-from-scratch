@@ -105,6 +105,7 @@ class GPT2:
 
     def __init__(self, hf_model):
         hf_model.eval()
+        self.hf = hf_model
         cfg = hf_model.config
         t = hf_model.transformer
         self.n_head = cfg.n_head
@@ -114,6 +115,11 @@ class GPT2:
         self.wte, self.wpe = t.wte.weight, t.wpe.weight
         self.blocks, self.ln_f = t.h, t.ln_f
         self.device = self.wte.device
+
+    def to_double(self):
+        """A float64 copy, for exact equivalence tests."""
+        import copy
+        return GPT2(copy.deepcopy(self.hf).double())
 
     @torch.no_grad()
     def __call__(self, idx, cache=None, start_pos=0, n_sink=None, window=None):
