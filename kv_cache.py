@@ -37,64 +37,110 @@ def attention_mask(qpos, kpos, n_sink=None, window=None):
 # Caches
 # --------------------------------------------------------------------------
 class FullKVCache:
-    """Keeps every key and value. Memory grows linearly with the sequence."""
+    """Keeps every key and value. Memory grows linearly with the sequence.
+
+    Keys/values live in a preallocated buffer that doubles when full, so a
+    decode step writes one slot instead of copying the whole cache.
+    Assumes the sequence starts at position 0.
+    """
 
     def __init__(self):
-        self.k, self.v, self.pos = {}, {}, {}
+        self.k, self.v, self.n = {}, {}, {}
 
     def update(self, layer, k, v, pos):
-        """Append new keys/values (B, H, T, D) for `layer`.
+        """Add new keys/values (B, H, T, D) for `layer`.
 
-        Returns the keys, values and positions the new queries attend over.
+        Returns the keys and values the new queries attend over, and their
+        positions (None when one query sees every key, so no mask is needed).
         """
+        T = k.shape[2]
+        n = self.n.get(layer, 0)
+        buf = self.k.get(layer)
+        if buf is None or n + T > buf.shape[2]:
+            cap = max(2 * (n + T), 64)
+            nk = k.new_empty(k.shape[0], k.shape[1], cap, k.shape[3])
+            nv = torch.empty_like(nk)
+            if buf is not None:
+                nk[:, :, :n] = buf[:, :, :n]
+                nv[:, :, :n] = self.v[layer][:, :, :n]
+            self.k[layer], self.v[layer] = nk, nv
+        self.k[layer][:, :, n:n + T] = k
+        self.v[layer][:, :, n:n + T] = v
+        self.n[layer] = n + T
+        kpos = None if T == 1 else torch.arange(n + T, device=k.device)
+        return self.k[layer][:, :, :n + T], self.v[layer][:, :, :n + T], kpos
+
+    def mask(self, qpos, kpos):
+        return None if kpos is None else attention_mask(qpos, kpos)
+
+    def num_tokens(self):
+        return self.n.get(0, 0)
+
+    def nbytes(self):
+        total = 0
+        for layer, buf in self.k.items():
+            B, H, _, D = buf.shape
+            total += 2 * B * H * self.n[layer] * D * buf.element_size()
+        return total
+
+
+class SlidingKVCache:
+    """Attention sinks + sliding window, stored as a ring buffer.
+
+    Keeps the first `n_sink` tokens of the sequence (they soak up attention
+    mass and keep the model stable) and the most recent `window` tokens.
+    Once the buffer holds n_sink + window tokens, each decode step writes the
+    new token over the oldest recent one: no copy and no mask, because every
+    stored key is one the new query may see. Slot order doesn't matter:
+    attention is a weighted sum over a set, and GPT-2's positions are
+    already baked into the token embeddings.
+    """
+
+    def __init__(self, n_sink=4, window=124):
+        self.n_sink, self.window = n_sink, window
+        self.budget = n_sink + window
+        self.k, self.v, self.n, self.seen, self.ptr = {}, {}, {}, {}, {}
+
+    def update(self, layer, k, v, pos):
+        T = k.shape[2]
+        if self.n.get(layer) == self.budget:  # ring buffer is full
+            if T != 1:
+                raise NotImplementedError("chunked prefill into a full cache")
+            slot = self.n_sink + self.ptr[layer]
+            self.k[layer][:, :, slot] = k[:, :, 0]
+            self.v[layer][:, :, slot] = v[:, :, 0]
+            self.ptr[layer] = (self.ptr[layer] + 1) % self.window
+            self.seen[layer] += 1
+            return self.k[layer], self.v[layer], None
+
+        # Still filling up (or prefilling).
         if layer in self.k:
             k = torch.cat([self.k[layer], k], dim=2)
             v = torch.cat([self.v[layer], v], dim=2)
-            pos = torch.cat([self.pos[layer], pos])
-        self.k[layer], self.v[layer], self.pos[layer] = k, v, pos
-        return k, v, pos
+        total = self.seen.get(layer, 0) + T
+        self.seen[layer] = total
+        # One new query with at most `budget` keys may see all of them.
+        kpos = None if T == 1 else torch.arange(total, device=k.device)
+        if total >= self.budget:
+            s, w = self.n_sink, self.window
+            self.k[layer] = torch.cat([k[:, :, :s], k[:, :, total - w:]], 2)
+            self.v[layer] = torch.cat([v[:, :, :s], v[:, :, total - w:]], 2)
+            self.n[layer], self.ptr[layer] = self.budget, 0  # oldest at slot s
+        else:
+            self.k[layer], self.v[layer], self.n[layer] = k, v, total
+        return k, v, kpos
 
     def mask(self, qpos, kpos):
-        # One new query sees every cached key: no mask needed.
-        if len(qpos) == 1:
+        if kpos is None:
             return None
-        return attention_mask(qpos, kpos)
+        return attention_mask(qpos, kpos, self.n_sink, self.window)
 
     def num_tokens(self):
-        return self.k[0].shape[2] if self.k else 0
+        return self.n.get(0, 0)
 
     def nbytes(self):
         return sum(t.numel() * t.element_size()
                    for d in (self.k, self.v) for t in d.values())
-
-
-class SlidingKVCache(FullKVCache):
-    """Attention sinks + sliding window.
-
-    Stores at most `n_sink + window` tokens per layer: the first `n_sink`
-    tokens of the sequence (which soak up attention mass and keep the model
-    stable) and the most recent `window` tokens. Older tokens are evicted.
-    """
-
-    def __init__(self, n_sink=4, window=124):
-        super().__init__()
-        self.n_sink, self.window = n_sink, window
-
-    def update(self, layer, k, v, pos):
-        k, v, pos = super().update(layer, k, v, pos)
-        # Evict for the next step. Positions are contiguous and sorted, so
-        # slicing keeps exactly the sinks and the last `window` tokens without
-        # a GPU sync. The current step still attends over the untrimmed set.
-        n = k.shape[2]
-        if n > self.n_sink + self.window:
-            s, w = self.n_sink, self.window
-            self.k[layer] = torch.cat([k[:, :, :s], k[:, :, n - w:]], dim=2)
-            self.v[layer] = torch.cat([v[:, :, :s], v[:, :, n - w:]], dim=2)
-            self.pos[layer] = torch.cat([pos[:s], pos[n - w:]])
-        return k, v, pos
-
-    def mask(self, qpos, kpos):
-        return attention_mask(qpos, kpos, self.n_sink, self.window)
 
 
 # --------------------------------------------------------------------------

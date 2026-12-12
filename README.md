@@ -52,7 +52,11 @@ Speed numbers only mean something if the cached model computes the same thing as
 
 Only the weights come from Hugging Face. The forward pass matches Hugging Face's GPT-2 logits to within about 1e-6.
 
-How the sliding cache works: each layer stores the first `n_sink` tokens plus the most recent `window` tokens and evicts the rest by slicing, so no GPU sync is needed. GPT-2 uses learned absolute position embeddings, so tokens keep their original positions and runs are limited to its 1024-token context.
+How the caches work:
+- **Full cache:** a preallocated buffer per layer that doubles when it fills, so a decode step writes one slot instead of re-concatenating the whole cache.
+- **Sliding cache:** a fixed-size ring buffer of `n_sink + window` slots. Once it's full, each new token overwrites the oldest recent token. There's no copying and no attention mask, because every stored key is one the new query is allowed to see. Slot order doesn't matter: attention is a weighted sum over a set, and GPT-2's learned absolute positions are already added to the embeddings. For the same reason, tokens keep their original positions and runs are limited to GPT-2's 1024-token context.
+
+The cache-equivalence tests run in float64 so they catch real bugs exactly. In float32, the cached and uncached paths differ by about 1e-4 in logits that are in the hundreds, from kernel rounding alone. The generation test runs in float32.
 
 ## Run it
 
